@@ -1,0 +1,697 @@
+<!DOCTYPE html>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700;800&display=swap" rel="stylesheet">
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Phoenix Suns Play-by-Play Viewer</title>
+
+    <!-- React + Babel -->
+    <script src="https://unpkg.com/react@18/umd/react.development.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.development.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <!-- Tailwind CSS -->
+    <script src="https://cdn.tailwindcss.com"></script>
+
+    <!-- Chart.js -->
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+
+    <style>
+        .play-highlight { transition: all 0.3s ease; }
+        .play-highlight:hover { background-color: #f3f4f6; transform: translateX(4px); }
+
+        .period-marker { background-color: #e5e7eb; font-weight: bold; }
+
+        /* Court image styling */
+        .court {
+            background-image: url('./court.png');
+            background-size: contain;
+            background-position: center;
+            background-repeat: no-repeat;
+            border: 2px solid #374151;
+            position: relative;
+            background-color: white;
+            transition: transform 0.3s ease-in-out;
+            cursor: zoom-in;
+        }
+
+        .court.zoomed {
+            transform: scale(2);
+            cursor: zoom-out;
+        }
+
+        .sq-good { color: #16a34a; font-weight: bold; }
+        .sq-bad { color: #dc2626; font-weight: bold; }
+    </style>
+</head>
+
+<body class="bg-[#1d1160]">
+<div id="root"></div>
+
+<script type="text/babel">
+
+const { useState, useEffect, useMemo, useRef } = React;
+
+/* ------------------------------
+   Load play-by-play JSON file
+------------------------------ */
+const usePlayByPlayData = () => {
+    const [data, setData] = useState(null);
+    const [loading, setLoading] = useState(true);
+    const [error, setError] = useState(null);
+
+    useEffect(() => {
+        const load = async () => {
+            try {
+                const res = await fetch("./play-by-play.json");
+                if (!res.ok) throw new Error("Failed to load data");
+                setData(await res.json());
+            } catch (err) {
+                setError(err.message);
+            } finally {
+                setLoading(false);
+            }
+        };
+        load();
+    }, []);
+
+    return { data, loading, error };
+};
+
+/* ------------------------------
+   Format clock into MM:SS
+------------------------------ */
+const formatClock = (clock) => {
+    if (!clock) return "";
+    const m = clock.match(/PT(\d+)M/);
+    const s = clock.match(/M(\d+\.\d+)S/);
+    if (!m || !s) return clock;
+
+    const min = m[1];
+    const sec = Math.floor(parseFloat(s[1])).toString().padStart(2, "0");
+    return `${min}:${sec}`;
+};
+
+/* ------------------------------
+   Pick an icon for play types
+------------------------------ */
+const getActionIcon = (type, sub, result) => {
+    const icons = {
+        "2pt": result === "Made" ? "🏀" : "❌",
+        "3pt": result === "Made" ? "🎯" : "❌",
+        freethrow: result === "Made" ? "✅" : "❌",
+        rebound: "📥",
+        turnover: "🔄",
+        foul: "⚠️",
+        steal: "🤲",
+        block: "✋",
+        period: "⏱️",
+        timeout: "⏸️",
+        substitution: "🔄",
+        jumpball: "↕️",
+        violation: "🚫"
+    };
+    return icons[type] || "•";
+};
+
+/* ------------------------------
+   Build stats from game actions
+------------------------------ */
+const useGameData = (pbp) => useMemo(() => {
+    if (!pbp?.actions) return { actions: [], teamStats: {}, playerStats: [] };
+
+    const actions = pbp.actions;
+
+    const teamStats = {
+        PHX: { name:"Suns", score:0, fgm:0,fga:0,fg3m:0,fg3a:0,ftm:0,fta:0,oreb:0,dreb:0,ast:0,turnovers:0,steals:0,blocks:0,fouls:0 },
+        POR: { name:"Trail Blazers", score:0, fgm:0,fga:0,fg3m:0,fg3a:0,ftm:0,fta:0,oreb:0,dreb:0,ast:0,turnovers:0,steals:0,blocks:0,fouls:0 }
+    };
+
+    const playerStats = {};
+
+    actions.forEach(a => {
+        const team = a.teamTricode;
+
+        // Update scoreboard numbers
+        if (a.scoreHome !== undefined) {
+            teamStats.POR.score = parseInt(a.scoreHome);
+            teamStats.PHX.score = parseInt(a.scoreAway);
+        }
+
+        // Track player stats
+        if (a.personId) {
+            if (!playerStats[a.personId]) {
+                playerStats[a.personId] = {
+                    id: a.personId,
+                    name: a.playerNameI || a.playerName,
+                    team,
+                    points:0, rebounds:0, assists:0, steals:0, blocks:0,
+                    turnovers:0, fouls:0,
+                    fgm:0, fga:0, fg3m:0, fg3a:0, ftm:0, fta:0,
+                    shots:[]
+                };
+            }
+
+            const p = playerStats[a.personId];
+
+            // Track FG attempts
+            if (["2pt","3pt"].includes(a.actionType)) {
+                p.shots.push({ type:a.actionType, result:a.shotResult, distance:a.shotDistance });
+            }
+
+            if (a.isFieldGoal === 1) {
+                p.fga++; teamStats[team].fga++;
+                if (a.shotResult === "Made") {
+                    p.fgm++; teamStats[team].fgm++;
+                    p.points += a.actionType==="3pt" ? 3 : 2;
+
+                    if (a.actionType==="3pt") {
+                        p.fg3m++; p.fg3a++;
+                        teamStats[team].fg3m++; teamStats[team].fg3a++;
+                    }
+                } else if (a.actionType==="3pt") {
+                    p.fg3a++; teamStats[team].fg3a++;
+                }
+            }
+
+            // Free throws
+            if (a.actionType === "freethrow") {
+                p.fta++; teamStats[team].fta++;
+                if (a.shotResult === "Made") {
+                    p.ftm++; teamStats[team].ftm++;
+                    p.points++;
+                }
+            }
+
+            // Rebounds
+            if (a.actionType === "rebound") {
+                p.rebounds++;
+                if (a.subType === "offensive") teamStats[team].oreb++;
+                else teamStats[team].dreb++;
+            }
+
+            // Other actions
+            if (a.assistPersonId === a.personId) p.assists++, teamStats[team].ast++;
+            if (a.actionType === "steal") p.steals++, teamStats[team].steals++;
+            if (a.actionType === "block") p.blocks++, teamStats[team].blocks++;
+            if (a.actionType === "turnover") p.turnovers++, teamStats[team].turnovers++;
+            if (a.actionType === "foul") p.fouls++, teamStats[team].fouls++;
+        }
+    });
+
+    return {
+        actions,
+        teamStats,
+        playerStats:Object.values(playerStats)
+    };
+
+}, [pbp]);
+
+/* ------------------------------
+   Expected FG model by distance
+------------------------------ */
+const expectedFG = (d) => {
+    if (d == null) return 0.45;
+    if (d <= 5) return 0.62;
+    if (d <= 10) return 0.48;
+    if (d <= 15) return 0.43;
+    if (d <= 22) return 0.40;
+    if (d <= 30) return 0.36;
+    return 0.24;
+};
+
+/* ------------------------------
+   Shot Quality graph + table
+------------------------------ */
+const ShotQualityAnalyzer = ({ playerStats }) => {
+    const canvasRef = useRef(null);
+    const [expanded, setExpanded] = useState(false);
+
+    // Build expected vs actual scoring numbers
+    const analysis = playerStats.map((p) => {
+        const name = p.name?.trim() !== "" ? p.name : "Unattributed Shot";
+
+        let expected=0, actual=0;
+
+        p.shots.forEach((s) => {
+            const e = expectedFG(s.distance);
+            expected += e * (s.type==="3pt" ? 3 : 2);
+
+            if (s.result==="Made") actual += (s.type==="3pt" ? 3 : 2);
+        });
+
+        return {
+            name,
+            attempts: p.shots.length,
+            expected:+expected.toFixed(2),
+            actual,
+            diff:+(actual-expected).toFixed(2)
+        };
+    }).filter(a => a.attempts>0);
+
+    const visibleRows = expanded ? analysis : analysis.slice(0, 5);
+
+    // Sort by biggest difference and take top 6
+    const top = [...analysis]
+        .sort((a,b)=>Math.abs(b.diff)-Math.abs(a.diff))
+        .slice(0, 6);
+
+    useEffect(() => {
+        if (!canvasRef.current) return;
+        const ctx = canvasRef.current.getContext("2d");
+
+        new Chart(ctx, {
+            type:"bar",
+            data:{
+                labels: top.map(p=>p.name),
+                datasets:[
+                    { label:"Expected", data:top.map(p=>p.expected), backgroundColor:"#93c5fd" },
+                    { label:"Actual", data:top.map(p=>p.actual), backgroundColor:"#34d399" }
+                ]
+            },
+            options:{ responsive:true, maintainAspectRatio:false }
+        });
+    }, [playerStats]);
+
+    return (
+        <div className="bg-white p-4 rounded-lg shadow-md">
+
+            <h3 className="text-lg font-bold mb-2 flex items-center gap-2">
+                Shot Quality & Expected Points
+            </h3>
+
+            <div className="h-40 mb-4">
+                <canvas ref={canvasRef}></canvas>
+            </div>
+
+            <table className="w-full text-sm">
+                <thead>
+                    <tr className="border-b">
+                        <th className="py-2 text-left">Player</th>
+                        <th className="py-2 text-right">Shots</th>
+                        <th className="py-2 text-right">Exp</th>
+                        <th className="py-2 text-right">Act</th>
+                        <th className="py-2 text-right">Diff</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {visibleRows.map((p,i)=>(
+                        <tr key={i} className="border-b">
+                            <td className="py-2">{p.name}</td>
+                            <td className="py-2 text-right">{p.attempts}</td>
+                            <td className="py-2 text-right">{p.expected}</td>
+                            <td className="py-2 text-right">{p.actual}</td>
+                            <td className={`py-2 text-right ${p.diff>=0 ? "sq-good" : "sq-bad"}`}>
+                                {p.diff}
+                            </td>
+                        </tr>
+                    ))}
+                </tbody>
+            </table>
+
+            {analysis.length > 5 && (
+                <button
+                    className="mt-3 text-sm text-blue-600 hover:underline"
+                    onClick={()=>setExpanded(!expanded)}
+                >
+                    {expanded ? "See Less ▲" : "See More ▼"}
+                </button>
+            )}
+
+        </div>
+    );
+};
+
+/* ------------------------------
+   Main scoreboard at top
+------------------------------ */
+const Scoreboard = ({ teamStats }) => (
+    <div className="bg-white rounded-lg shadow-md p-6 mb-6">
+        <div className="flex justify-between items-center">
+            <div className="text-center flex-1">
+                <div className="text-xl font-bold">{teamStats.POR.name}</div>
+                <div className="text-4xl font-bold text-blue-600 my-2">{teamStats.POR.score}</div>
+                <div className="text-sm text-gray-500">Home</div>
+            </div>
+
+            <div className="text-2xl mx-8 text-gray-500">VS</div>
+
+            <div className="text-center flex-1">
+                <div className="text-xl font-bold">{teamStats.PHX.name}</div>
+                <div className="text-4xl font-bold text-orange-600 my-2">{teamStats.PHX.score}</div>
+                <div className="text-sm text-gray-500">Away</div>
+            </div>
+        </div>
+    </div>
+);
+
+/* ------------------------------
+   Team stats boxes
+------------------------------ */
+const TeamStats = ({ teamStats }) => {
+    const pct = (m,a)=>a===0 ? "0.0" : ((m/a)*100).toFixed(1);
+
+    return (
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-6 mb-6">
+            {Object.entries(teamStats).map(([code,stats])=>(
+                <div key={code} className="bg-white rounded-lg shadow-md p-6">
+                    <h3 className="text-xl font-bold mb-4 border-b pb-2">{stats.name} Statistics</h3>
+
+                    <div className="grid grid-cols-2 md:grid-cols-4 gap-4 text-sm">
+                        <div className="text-center bg-gray-50 rounded p-3">
+                            <div className="font-bold text-lg">{stats.fgm}-{stats.fga}</div>
+                            <div className="text-gray-600">FG ({pct(stats.fgm,stats.fga)}%)</div>
+                        </div>
+                        <div className="text-center bg-gray-50 rounded p-3">
+                            <div className="font-bold text-lg">{stats.fg3m}-{stats.fg3a}</div>
+                            <div className="text-gray-600">3PT ({pct(stats.fg3m,stats.fg3a)}%)</div>
+                        </div>
+                        <div className="text-center bg-gray-50 rounded p-3">
+                            <div className="font-bold text-lg">{stats.ftm}-{stats.fta}</div>
+                            <div className="text-gray-600">FT ({pct(stats.ftm,stats.fta)}%)</div>
+                        </div>
+
+                        <div className="text-center bg-gray-50 rounded p-3">
+                            <div className="font-bold text-lg">{stats.oreb + stats.dreb}</div>
+                            <div className="text-gray-600">REB</div>
+                        </div>
+                        <div className="text-center bg-gray-50 rounded p-3">
+                            <div className="font-bold text-lg">{stats.ast}</div>
+                            <div className="text-gray-600">AST</div>
+                        </div>
+                        <div className="text-center bg-gray-50 rounded p-3">
+                            <div className="font-bold text-lg">{stats.turnovers}</div>
+                            <div className="text-gray-600">TO</div>
+                        </div>
+                        <div className="text-center bg-gray-50 rounded p-3">
+                            <div className="font-bold text-lg">{stats.steals}</div>
+                            <div className="text-gray-600">STL</div>
+                        </div>
+                        <div className="text-center bg-gray-50 rounded p-3">
+                            <div className="font-bold text-lg">{stats.blocks}</div>
+                            <div className="text-gray-600">BLK</div>
+                        </div>
+                    </div>
+                </div>
+            ))}
+        </div>
+    );
+};
+
+/* ------------------------------
+   Play-by-play scrolling feed
+------------------------------ */
+const PlayByPlayFeed = ({ actions, onPlayClick }) => {
+    const [filter,setFilter]=useState("all");
+    const [search,setSearch]=useState("");
+
+    // Filter and search plays
+    const filtered = actions.filter(a=>{
+        if (filter==="scoring" && !["2pt","3pt","freethrow"].includes(a.actionType)) return false;
+        if (filter==="turnovers" && a.actionType!=="turnover") return false;
+        if (filter==="rebounds" && a.actionType!=="rebound") return false;
+        if (filter==="fouls" && a.actionType!=="foul") return false;
+
+        if (search.length>0) {
+            const s = search.toLowerCase();
+            return (
+                a.description?.toLowerCase().includes(s) ||
+                a.playerNameI?.toLowerCase().includes(s) ||
+                a.playerName?.toLowerCase().includes(s)
+            );
+        }
+        return true;
+    });
+
+    return (
+        <div className="bg-white p-6 rounded-lg shadow-md">
+            <div className="flex flex-col sm:flex-row justify-between mb-4 gap-3">
+                <h3 className="text-xl font-bold">Play-by-Play Feed</h3>
+
+                <div className="flex gap-2">
+                    <input
+                        type="text"
+                        placeholder="Search plays..."
+                        className="border rounded px-3 py-2 text-sm"
+                        value={search}
+                        onChange={(e)=>setSearch(e.target.value)}
+                    />
+                    <select
+                        className="border rounded px-3 py-2 text-sm"
+                        value={filter}
+                        onChange={(e)=>setFilter(e.target.value)}
+                    >
+                        <option value="all">All</option>
+                        <option value="scoring">Scoring</option>
+                        <option value="turnovers">Turnovers</option>
+                        <option value="rebounds">Rebounds</option>
+                        <option value="fouls">Fouls</option>
+                    </select>
+                </div>
+            </div>
+
+            <div className="max-h-96 overflow-y-auto border rounded">
+                {filtered.map((a,i)=>(
+                    <div
+                        key={i}
+                        className={`flex py-3 px-4 border-b play-highlight cursor-pointer ${
+                            a.actionType==="period" ? "period-marker" : ""
+                        }`}
+                        onClick={()=>onPlayClick(a)}
+                    >
+                        <div className="w-16 text-gray-500 font-mono">{formatClock(a.clock)}</div>
+                        <div className="w-8 text-lg text-center">{getActionIcon(a.actionType,a.subType,a.shotResult)}</div>
+                        <div className="flex-1 text-sm">
+                            <div className="font-medium">{a.description}</div>
+                        </div>
+                        {(a.scoreHome!==undefined)&&(
+                            <div className="text-sm font-mono text-gray-600 ml-4">
+                                {a.scoreHome}-{a.scoreAway}
+                            </div>
+                        )}
+                    </div>
+                ))}
+            </div>
+        </div>
+    );
+};
+
+/* ------------------------------
+   Shot chart with zoomable court
+------------------------------ */
+const ShotChart = ({ actions }) => {
+    const [zoom, setZoom] = React.useState(false);
+
+    // Only shots with x,y coordinates
+    const shots = actions.filter(a =>
+        ["2pt","3pt"].includes(a.actionType) &&
+        a.x != null && a.y != null
+    );
+
+    const made = shots.filter(s => s.shotResult === "Made");
+    const missed = shots.filter(s => s.shotResult === "Missed");
+
+    return (
+        <div className="bg-white p-6 rounded-lg shadow-md">
+
+            <div className="flex items-center mb-4">
+                <h3 className="text-xl font-bold mr-2">Shot Chart</h3>
+            </div>
+
+            <div
+                className={`court h-80 rounded relative overflow-visible ${zoom ? "zoomed" : ""}`}
+                onClick={() => setZoom(!zoom)}
+            >
+                {shots.map((s,i)=>(
+                    <div
+                        key={i}
+                        className={`absolute w-4 h-4 rounded-full border-2 border-white transform -translate-x-1/2 -translate-y-1/2 ${
+                            s.shotResult === "Made" ? "bg-green-500" : "bg-red-500"
+                        }`}
+                        style={{ left:`${s.x}%`, top:`${s.y}%` }}
+                    ></div>
+                ))}
+            </div>
+
+            <div className="flex justify-center mt-4 space-x-6 text-sm">
+                <div className="flex items-center">
+                    <div className="w-4 h-4 bg-green-500 rounded-full mr-2 border-2 border-white"></div>
+                    Made ({made.length})
+                </div>
+
+                <div className="flex items-center">
+                    <div className="w-4 h-4 bg-red-500 rounded-full mr-2 border-2 border-white"></div>
+                    Missed ({missed.length})
+                </div>
+            </div>
+        </div>
+    );
+};
+
+/* ------------------------------
+   Table of top players
+------------------------------ */
+const PlayerStatsTable = ({ playerStats }) => {
+    const top = [...playerStats].sort((a,b)=>b.points-a.points).slice(0,10);
+
+    return (
+        <div className="bg-white p-6 rounded-lg shadow-md">
+            <h3 className="text-xl font-bold mb-4">Top Performers</h3>
+
+            <div className="overflow-x-auto">
+                <table className="w-full text-sm">
+                    <thead>
+                        <tr className="border-b">
+                            <th className="py-2 text-left">Player</th>
+                            <th className="py-2 text-right">PTS</th>
+                            <th className="py-2 text-right">REB</th>
+                            <th className="py-2 text-right">AST</th>
+                            <th className="py-2 text-right">FG</th>
+                            <th className="py-2 text-right">3PT</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {top.map(p=>(
+                            <tr key={p.id} className="border-b hover:bg-gray-50">
+                                <td className="py-2">
+                                    <div className="font-medium">{p.name}</div>
+                                    <div className="text-xs text-gray-500">{p.team}</div>
+                                </td>
+                                <td className="text-right py-2 font-bold">{p.points}</td>
+                                <td className="text-right py-2">{p.rebounds}</td>
+                                <td className="text-right py-2">{p.assists}</td>
+                                <td className="text-right py-2">{p.fgm}-{p.fga}</td>
+                                <td className="text-right py-2">{p.fg3m}-{p.fg3a}</td>
+                            </tr>
+                        ))}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+    );
+};
+
+/* ------------------------------
+   Detailed info for a selected play
+------------------------------ */
+const PlayDetails = ({ play, onClose }) => {
+    if (!play) return null;
+
+    return (
+        <div className="bg-white p-6 rounded-lg shadow-md mb-6">
+            <div className="flex justify-between items-start mb-4">
+                <h3 className="text-xl font-bold">Play Details</h3>
+                <button onClick={onClose} className="text-gray-500 hover:text-gray-700">✕</button>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-6 text-sm">
+
+                <div>
+                    <div><strong>Time:</strong> {formatClock(play.clock)}</div>
+                    <div><strong>Period:</strong> {play.period}</div>
+                    <div><strong>Action:</strong> {play.actionType} {play.subType}</div>
+                    <div><strong>Player:</strong> {play.playerNameI || play.playerName || "N/A"}</div>
+                    <div><strong>Team:</strong> {play.teamTricode || "N/A"}</div>
+                    <div><strong>Result:</strong> {play.shotResult || "N/A"}</div>
+                </div>
+
+                <div>
+                    <strong>Description:</strong> {play.description}
+                    {play.x != null && play.y != null && (
+                        <div><strong>Location:</strong> ({play.x.toFixed(1)}, {play.y.toFixed(1)})</div>
+                    )}
+                    {play.shotDistance && (
+                        <div><strong>Distance:</strong> {play.shotDistance.toFixed(1)} ft</div>
+                    )}
+                </div>
+
+            </div>
+        </div>
+    );
+};
+
+/* ------------------------------
+   Main Application
+------------------------------ */
+const App = () => {
+    const { data, loading, error } = usePlayByPlayData();
+    const [selectedPlay, setSelectedPlay] = useState(null);
+
+    const { teamStats, playerStats, actions } = useGameData(data);
+
+    if (loading) return <div className="p-10 text-center text-lg">Loading game data...</div>;
+    if (error) return <div className="p-10 text-center text-red-600">Error: {error}</div>;
+
+    return (
+        <div className="min-h-screen p-4">
+            <div className="max-w-7xl mx-auto">
+
+                {/* Top header box */}
+                <header className="mb-8">
+                    <div className="bg-white rounded-lg shadow-md p-6 relative text-center">
+
+                        <img
+  src="./suns.png"
+  alt="Phoenix Suns Logo"
+  className="absolute top-2 left-2 w-24 h-24 object-contain"
+/>
+
+
+
+                        <h1
+                            className="text-4xl font-extrabold tracking-tight"
+                            style={{ color: "#1d1160", fontFamily: "Inter, sans-serif" }}
+                        >
+                            Phoenix Suns Play-by-Play Viewer
+                        </h1>
+
+                        <p
+                            className="text-lg font-medium"
+                            style={{ color: "#e56020", fontFamily: "Inter, sans-serif" }}
+                        >
+                            Advanced coaching analytics and game visualization
+                        </p>
+
+                        <p
+                            className="text-sm mt-1 font-semibold"
+                            style={{ color: "#e56020", fontFamily: "Inter, sans-serif" }}
+                        >
+                            Built by: Jayesh Chaudhary
+                        </p>
+
+                    </div>
+                </header>
+
+                <Scoreboard teamStats={teamStats} />
+                <TeamStats teamStats={teamStats} />
+
+                {/* 3-column layout below */}
+                <div className="grid grid-cols-1 xl:grid-cols-3 gap-6 mb-6">
+
+                    <div className="xl:col-span-2 space-y-6">
+                        <PlayByPlayFeed actions={actions} onPlayClick={setSelectedPlay} />
+                        <PlayerStatsTable playerStats={playerStats} />
+                    </div>
+
+                    <div className="space-y-6">
+                        <ShotChart actions={actions} />
+                        <ShotQualityAnalyzer playerStats={playerStats} />
+                    </div>
+
+                </div>
+
+                <PlayDetails play={selectedPlay} onClose={()=>setSelectedPlay(null)} />
+
+            </div>
+        </div>
+    );
+};
+
+ReactDOM.render(<App />, document.getElementById("root"));
+
+</script>
+</body>
+</html>
+
+
